@@ -8,12 +8,12 @@
     "source": "github"
   },
   "websiteUrl": "https://sidd27.github.io/infrawise/",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "infrawise",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "runtimeHint": "node",
       "transport": {
         "type": "stdio",
