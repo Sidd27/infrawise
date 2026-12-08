@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
-import type { SystemGraph } from '../../types.js';
+import type { Finding, SystemGraph } from '../../types.js';
 import type { IaCLambda } from '../../adapters/iac/terraform.js';
-import { PipelineAnalyzer } from '../pipeline.js';
+import { PipelineAnalyzer, addLambdaCodeLinks } from '../pipeline.js';
 
 // producer fn -> queue -> lambda consumer; consumer code scans a table.
 function pipelineGraph(opts: {
@@ -9,6 +9,7 @@ function pipelineGraph(opts: {
   consumerFnName: string;
   consumerFnFile: string;
   dlq: boolean;
+  consumerHandler?: string;
 }): SystemGraph {
   return {
     nodes: [
@@ -26,7 +27,12 @@ function pipelineGraph(opts: {
         hasDLQ: opts.dlq,
         encrypted: true,
       },
-      { id: `lambda:aws:${opts.consumerLambda}`, type: 'lambda', name: opts.consumerLambda },
+      {
+        id: `lambda:aws:${opts.consumerLambda}`,
+        type: 'lambda',
+        name: opts.consumerLambda,
+        ...(opts.consumerHandler === undefined ? {} : { handler: opts.consumerHandler }),
+      },
       {
         id: `function:${opts.consumerFnFile}:${opts.consumerFnName}`,
         type: 'function',
@@ -98,6 +104,99 @@ describe('PipelineAnalyzer — scan in pipeline', () => {
     const analyzer = PipelineAnalyzer;
     const findings = await analyzer(graph);
     expect(findings.filter((f) => f.issue.includes('Full scan runs inside'))).toHaveLength(0);
+  });
+
+  it('emits HIGH when only the deployment identifies the handler', async () => {
+    const graph = pipelineGraph({
+      consumerLambda: 'processOrders',
+      consumerHandler: 'orders.handler',
+      consumerFnName: 'handler',
+      consumerFnFile: 'src/orders.ts',
+      dlq: true,
+    });
+    const scan = (await PipelineAnalyzer(graph)).filter((f) =>
+      f.issue.includes('Full scan runs inside'),
+    );
+    expect(scan).toHaveLength(1);
+    expect(scan[0]!.severity).toBe('high');
+    expect(scan[0]!.issue).toContain('(proven)');
+    expect(scan[0]!.description).toContain('proven from a deployed or declared handler');
+  });
+});
+
+describe('addLambdaCodeLinks — handler provenance on the edge', () => {
+  const iac: IaCLambda[] = [
+    { name: 'processOrders', handler: 'index.handler', source: 'terraform', filePath: 'main.tf' },
+  ];
+  const linkedGraph = (handler?: string): SystemGraph => ({
+    nodes: [
+      {
+        id: 'lambda:aws:processOrders',
+        type: 'lambda',
+        name: 'processOrders',
+        ...(handler ? { handler } : {}),
+      },
+      {
+        id: 'function:src/orders.ts:handler',
+        type: 'function',
+        name: 'handler',
+        file: 'src/orders.ts',
+      },
+    ],
+    edges: [],
+  });
+
+  it('records which source resolved the link and the drift, and keeps the declaration on the node', () => {
+    const graph = linkedGraph('orders.handler');
+    addLambdaCodeLinks(graph, iac);
+    const lambda = graph.nodes.find((n) => n.type === 'lambda');
+    expect(lambda?.type === 'lambda' ? lambda.declaredHandler : undefined).toBe('index.handler');
+    expect(graph.edges).toEqual([
+      {
+        from: 'lambda:aws:processOrders',
+        to: 'function:src/orders.ts:handler',
+        type: 'implemented_by',
+        confidence: 'proven',
+        handlerSource: 'deployed',
+        handlerDrift: 'modified',
+      },
+    ]);
+  });
+
+  it('records the refusal on the node when the deployed handler names unscanned code', () => {
+    const graph = linkedGraph('ghost.handler');
+    addLambdaCodeLinks(graph, []);
+    const lambda = graph.nodes.find((n) => n.type === 'lambda');
+    expect(graph.edges).toEqual([]);
+    expect(lambda?.type === 'lambda' ? lambda.unresolvedLink : undefined).toEqual({
+      reason: 'no_match',
+      candidates: [],
+    });
+  });
+
+  it('keeps the first declaration for a Lambda declared twice', () => {
+    const graph = linkedGraph('orders.handler');
+    addLambdaCodeLinks(graph, [
+      iac[0]!,
+      {
+        name: 'processOrders',
+        handler: 'orders.handler',
+        source: 'terraform',
+        filePath: 'main.tf',
+      },
+    ]);
+    const lambda = graph.nodes.find((n) => n.type === 'lambda');
+    expect(lambda?.type === 'lambda' ? lambda.declaredHandler : undefined).toBe('index.handler');
+  });
+
+  it('ignores a declaration without a handler and uses the next one', () => {
+    const graph = linkedGraph('orders.handler');
+    addLambdaCodeLinks(graph, [
+      { name: 'processOrders', source: 'terraform', filePath: 'main.tf' },
+      iac[0]!,
+    ]);
+    const lambda = graph.nodes.find((n) => n.type === 'lambda');
+    expect(lambda?.type === 'lambda' ? lambda.declaredHandler : undefined).toBe('index.handler');
   });
 });
 
@@ -287,5 +386,126 @@ describe('PipelineAnalyzer — repeated table access across a pipeline', () => {
     const repeated = findings.filter((f) => f.issue.includes('multiple stages'));
     expect(repeated).toHaveLength(1);
     expect(repeated[0]!.severity).toBe('verify');
+  });
+});
+
+// One source function, several deployments. `index.handler` declared by each
+// Lambda is the ordinary shared-entrypoint shape, not a normalization edge case.
+const SHARED_FN = 'function:src/orders/index.ts:handler';
+
+function sharedHandlerGraph(lambdaNames: string[]): SystemGraph {
+  return {
+    nodes: [
+      { id: SHARED_FN, type: 'function', name: 'handler', file: 'src/orders/index.ts' },
+      { id: 'table:dynamo:Orders', type: 'table', name: 'Orders', databaseType: 'dynamodb' },
+      ...lambdaNames.map((n) => ({ id: `lambda:aws:${n}`, type: 'lambda' as const, name: n })),
+    ],
+    edges: [
+      ...lambdaNames.map((n) => ({
+        from: 'queue:aws:order-events',
+        to: `lambda:aws:${n}`,
+        type: 'triggers' as const,
+      })),
+      { from: SHARED_FN, to: 'table:dynamo:Orders', type: 'scan' as const },
+    ],
+  };
+}
+
+const sharedHandlerIac = (lambdaNames: string[]): IaCLambda[] =>
+  lambdaNames.map((n) => ({
+    name: n,
+    handler: 'src/orders/index.handler',
+    source: 'terraform' as const,
+    filePath: 'main.tf',
+  }));
+
+const scanFindings = (findings: Finding[]) =>
+  findings.filter((f) => f.issue.includes('Full scan runs inside'));
+
+describe('PipelineAnalyzer - several Lambdas share one handler', () => {
+  it('names every linked Lambda in one finding at HIGH when all links are proven', async () => {
+    const names = ['orders-prod', 'orders-reindex', 'orders-legacy'];
+    const findings = scanFindings(
+      await PipelineAnalyzer(sharedHandlerGraph(names), sharedHandlerIac(names)),
+    );
+    expect(findings).toHaveLength(1);
+    expect(findings[0]!.severity).toBe('high');
+    expect(findings[0]!.metadata?.lambdas).toEqual([
+      { lambda: 'orders-legacy', confidence: 'proven' },
+      { lambda: 'orders-prod', confidence: 'proven' },
+      { lambda: 'orders-reindex', confidence: 'proven' },
+    ]);
+    expect(findings[0]!.issue).toContain('3 event-triggered Lambdas');
+    for (const name of names) expect(findings[0]!.issue).toContain(`"${name}" (proven)`);
+  });
+
+  it('keeps HIGH when one link is proven and another is inferred, marking each name', async () => {
+    const graph = sharedHandlerGraph(['orders-prod', 'index']);
+    const findings = scanFindings(await PipelineAnalyzer(graph, sharedHandlerIac(['orders-prod'])));
+    expect(findings).toHaveLength(1);
+    expect(findings[0]!.severity).toBe('high');
+    expect(findings[0]!.issue).toContain('"orders-prod" (proven)');
+    expect(findings[0]!.issue).toContain('"index" (inferred)');
+    expect(findings[0]!.description).toContain('verify them before acting');
+  });
+
+  it('caps to VERIFY when no link is proven', async () => {
+    const findings = scanFindings(await PipelineAnalyzer(sharedHandlerGraph(['index']), []));
+    expect(findings).toHaveLength(1);
+    expect(findings[0]!.severity).toBe('verify');
+    expect(findings[0]!.issue).toContain('"index" (inferred)');
+  });
+
+  it('produces identical output when the links arrive in another order', async () => {
+    const names = ['orders-prod', 'orders-reindex', 'orders-legacy'];
+    const forward = scanFindings(
+      await PipelineAnalyzer(sharedHandlerGraph(names), sharedHandlerIac(names)),
+    );
+    const reversedGraph = sharedHandlerGraph(names);
+    const reversed = scanFindings(
+      await PipelineAnalyzer(
+        { nodes: [...reversedGraph.nodes].reverse(), edges: [...reversedGraph.edges].reverse() },
+        sharedHandlerIac([...names].reverse()),
+      ),
+    );
+    expect(reversed).toEqual(forward);
+  });
+
+  it('names every Lambda in the text, not only in metadata', async () => {
+    const names = ['l1', 'l2', 'l3', 'l4', 'l5', 'l6', 'l7'];
+    const findings = scanFindings(
+      await PipelineAnalyzer(sharedHandlerGraph(names), sharedHandlerIac(names)),
+    );
+    expect(findings).toHaveLength(1);
+    expect(findings[0]!.metadata?.lambdas).toHaveLength(7);
+    for (const name of names) expect(findings[0]!.issue).toContain(`"${name}" (proven)`);
+  });
+
+  it('does not name a Lambda twice when IaC declares it twice', async () => {
+    const names = ['orders-prod'];
+    const findings = scanFindings(
+      await PipelineAnalyzer(sharedHandlerGraph(names), [
+        ...sharedHandlerIac(names),
+        ...sharedHandlerIac(names),
+      ]),
+    );
+    expect(findings).toHaveLength(1);
+    expect(findings[0]!.metadata?.lambdas).toEqual([
+      { lambda: 'orders-prod', confidence: 'proven' },
+    ]);
+  });
+
+  it('ignores a Lambda that shares the handler but has no trigger', async () => {
+    const graph = sharedHandlerGraph(['orders-prod']);
+    const findings = scanFindings(
+      await PipelineAnalyzer(graph, [
+        ...sharedHandlerIac(['orders-prod']),
+        ...sharedHandlerIac(['orders-cron']),
+      ]),
+    );
+    expect(findings).toHaveLength(1);
+    expect(findings[0]!.metadata?.lambdas).toEqual([
+      { lambda: 'orders-prod', confidence: 'proven' },
+    ]);
   });
 });

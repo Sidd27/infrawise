@@ -2,11 +2,17 @@ import type { SystemGraph, UnresolvedLink } from '../types.js';
 import type { IaCLambda } from '../adapters/iac/terraform.js';
 
 export type LinkConfidence = 'inferred' | 'proven';
+export type HandlerSource = 'deployed' | 'declared';
+export type HandlerDrift = 'in_sync' | 'modified' | 'not_checked';
 
 export interface LambdaCodeLink {
   lambdaId: string;
   functionId: string;
   confidence: LinkConfidence;
+  // Set only on proven links: which source resolved the handler, and whether a
+  // declared and a deployed handler were both read and disagree.
+  handlerSource?: HandlerSource;
+  handlerDrift?: HandlerDrift;
 }
 
 export interface UnresolvedLambdaLink extends UnresolvedLink {
@@ -50,16 +56,48 @@ function functionNodes(graph: SystemGraph) {
     (n): n is Extract<typeof n, { type: 'function' }> => n.type === 'function',
   );
 }
+type FunctionNode = ReturnType<typeof functionNodes>[number];
+
+interface FunctionIndex {
+  // Keyed by the handler's file base and export name: `orders\0handler`.
+  byHandler: Map<string, FunctionNode[]>;
+  // Keyed by every name a Lambda can be matched against: the normalised
+  // function name and the normalised file basename, when they differ.
+  byNameOrFile: Map<string, FunctionNode[]>;
+}
+
+// Built once per link pass. Without it every Lambda filtered the whole function
+// list and recomputed normalizeName per comparison, which is quadratic: 5000
+// Lambdas took 30s on a synthetic graph.
+function buildFunctionIndex(fns: FunctionNode[]): FunctionIndex {
+  const byHandler = new Map<string, FunctionNode[]>();
+  const byNameOrFile = new Map<string, FunctionNode[]>();
+  const push = (map: Map<string, FunctionNode[]>, key: string, f: FunctionNode) => {
+    const list = map.get(key);
+    if (list) list.push(f);
+    else map.set(key, [f]);
+  };
+  for (const f of fns) {
+    push(byHandler, `${fileBaseNoExt(f.file)}\0${f.name}`, f);
+    const nameKey = normalizeName(f.name);
+    const fileKey = normalizeName(f.file);
+    if (nameKey) push(byNameOrFile, nameKey, f);
+    // A function whose name and file normalise to one key is one match, not two.
+    if (fileKey && fileKey !== nameKey) push(byNameOrFile, fileKey, f);
+  }
+  return { byHandler, byNameOrFile };
+}
 
 function resolve(
   lambdaId: string,
   matches: { id: string }[],
   confidence: LinkConfidence,
   out: LinkResult,
+  provenance: Pick<LambdaCodeLink, 'handlerSource' | 'handlerDrift'> = {},
 ): void {
   const [only] = matches;
   if (matches.length === 1 && only) {
-    out.links.push({ lambdaId, functionId: only.id, confidence });
+    out.links.push({ lambdaId, functionId: only.id, confidence, ...provenance });
   } else if (matches.length === 0) {
     out.unresolved.push({ lambdaId, reason: 'no_match', candidates: [] });
   } else {
@@ -73,7 +111,7 @@ function resolve(
 
 export class HeuristicLinker {
   link(graph: SystemGraph): LinkResult {
-    const fns = functionNodes(graph);
+    const index = buildFunctionIndex(functionNodes(graph));
     const out: LinkResult = { links: [], unresolved: [] };
 
     // normalizeName deletes the tokens that tell `checkout-handler-prod` from
@@ -102,12 +140,7 @@ export class HeuristicLinker {
       }
       const [lam] = lams;
       if (!lam) continue;
-      const matches = fns.filter((f) => {
-        const byName = normalizeName(f.name);
-        const byFile = normalizeName(f.file);
-        return (byName !== '' && byName === key) || (byFile !== '' && byFile === key);
-      });
-      resolve(lam.id, matches, 'inferred', out);
+      resolve(lam.id, index.byNameOrFile.get(key) ?? [], 'inferred', out);
     }
     return out;
   }
@@ -123,42 +156,97 @@ function parseHandler(handler: string): { fileBase: string; exportName: string }
 }
 
 function fileBaseNoExt(file: string): string {
-  const base = file.split('/').pop() ?? file;
-  return base.replace(/\.(ts|js|mjs|cjs)$/, '');
+  // Scanner paths are posix for TS on every platform, but the Python scanner
+  // emits os.path.join output, which is backslash-separated on Windows.
+  const base = file.split(/[\\/]/).pop() ?? file;
+  return base.replace(/\.(ts|js|mjs|cjs|py)$/, '');
 }
 
-export class IaCHandlerLinker {
+function handlerMatches(handler: string, index: FunctionIndex): FunctionNode[] {
+  const { fileBase, exportName } = parseHandler(handler);
+  if (!exportName || !fileBase) return [];
+  return index.byHandler.get(`${fileBase}\0${exportName}`) ?? [];
+}
+
+function driftOf(deployed: string | undefined, declared: string[]): HandlerDrift {
+  if (!deployed || declared.length === 0) return 'not_checked';
+  const target = parseHandler(deployed);
+  // Compared as resolved identities, not raw strings: './orders.handler' and
+  // 'orders.handler' name the same file and export, and two declarations that
+  // disagree must never read as agreement because of record order.
+  const same = declared.every((handler) => {
+    const other = parseHandler(handler);
+    return other.fileBase === target.fileBase && other.exportName === target.exportName;
+  });
+  return same ? 'in_sync' : 'modified';
+}
+
+// The deployed handler is what the running function uses, so it resolves first;
+// the declaration is the fallback, not a competitor. A Lambda whose deployment
+// names code outside the scan keeps that refusal instead of falling through to
+// a name guess: the name is not evidence against the handler string.
+export class HandlerLinker {
   constructor(private readonly iacLambdas: IaCLambda[]) {}
 
   link(graph: SystemGraph): LinkResult {
-    const lambdaIds = new Set(lambdaNodes(graph).map((n) => n.id));
-    const fns = functionNodes(graph);
+    const index = buildFunctionIndex(functionNodes(graph));
     const out: LinkResult = { links: [], unresolved: [] };
+    const declaredByName = new Map<string, string[]>();
     for (const il of this.iacLambdas) {
       if (!il.handler) continue;
-      const lambdaId = `lambda:aws:${il.name}`;
-      if (!lambdaIds.has(lambdaId)) continue;
-      const { fileBase, exportName } = parseHandler(il.handler);
-      if (!exportName || !fileBase) continue;
-      const matches = fns.filter(
-        (f) => f.name === exportName && fileBaseNoExt(f.file) === fileBase,
-      );
-      resolve(lambdaId, matches, 'proven', out);
+      const declared = declaredByName.get(il.name);
+      if (declared) declared.push(il.handler);
+      else declaredByName.set(il.name, [il.handler]);
+    }
+    for (const lam of lambdaNodes(graph)) {
+      const deployed = lam.handler || undefined;
+      const declaredList = declaredByName.get(lam.name) ?? [];
+      const [declared] = declaredList;
+      const drift = driftOf(deployed, declaredList);
+      const viaDeployed = deployed ? handlerMatches(deployed, index) : [];
+      const viaDeclared = declared ? handlerMatches(declared, index) : [];
+      if (viaDeployed.length > 0) {
+        resolve(lam.id, viaDeployed, 'proven', out, {
+          handlerSource: 'deployed',
+          handlerDrift: drift,
+        });
+      } else if (viaDeclared.length > 0) {
+        resolve(lam.id, viaDeclared, 'proven', out, {
+          handlerSource: 'declared',
+          handlerDrift: drift,
+        });
+      } else if (deployed) {
+        out.unresolved.push({ lambdaId: lam.id, reason: 'no_match', candidates: [] });
+      } else if (declared) {
+        out.unresolved.push({ lambdaId: lam.id, reason: 'no_match', candidates: [] });
+      }
     }
     return out;
   }
 }
 
 export function compositeLink(iacLambdas: IaCLambda[], graph: SystemGraph): LinkResult {
-  const iac = new IaCHandlerLinker(iacLambdas).link(graph);
+  const handler = new HandlerLinker(iacLambdas).link(graph);
   const heuristic = new HeuristicLinker().link(graph);
-  const covered = new Set(iac.links.map((l) => l.lambdaId));
-  const links = [...iac.links, ...heuristic.links.filter((l) => !covered.has(l.lambdaId))];
+  const covered = new Set(handler.links.map((l) => l.lambdaId));
+  // A handler that was read and still left the Lambda unresolved is stronger
+  // evidence than a name similarity, so those Lambdas are not eligible for the
+  // heuristic either. Without this the refusal is dropped for exactly the
+  // Lambdas whose name collides with a scanned file, and the edge silently
+  // reads `inferred`.
+  const byId = new Map(lambdaNodes(graph).map((n) => [n.id, n] as const));
+  const contradicted = new Set(
+    handler.unresolved.filter((u) => Boolean(byId.get(u.lambdaId)?.handler)).map((u) => u.lambdaId),
+  );
+  const links = [
+    ...handler.links,
+    ...heuristic.links.filter((l) => !covered.has(l.lambdaId) && !contradicted.has(l.lambdaId)),
+  ];
   const linked = new Set(links.map((l) => l.lambdaId));
-  // The IaC linker's refusal names the declared handler's failure, which is
-  // more specific than the name heuristic's, so it wins when both refused.
+  // The handler refusal names the file the deployment runs, which is more
+  // specific than the name heuristic's, so it wins when both refused.
   const byLambda = new Map<string, UnresolvedLambdaLink>();
-  for (const u of [...heuristic.unresolved, ...iac.unresolved]) byLambda.set(u.lambdaId, u);
+  for (const u of [...heuristic.unresolved, ...handler.unresolved]) byLambda.set(u.lambdaId, u);
   const unresolved = [...byLambda.values()].filter((u) => !linked.has(u.lambdaId));
   return { links, unresolved };
 }
