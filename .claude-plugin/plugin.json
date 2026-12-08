@@ -1,6 +1,6 @@
 {
   "name": "infrawise",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Live AWS, database & Kafka infrastructure context for AI coding assistants via MCP.",
   "author": {
     "name": "Sidd27",
