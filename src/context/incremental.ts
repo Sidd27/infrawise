@@ -78,7 +78,9 @@ export class RepositoryScanner {
       if (!fs.existsSync(file)) this.removeDependencies(file);
     }
     this.store(await scanTypeScriptPaths(files));
-    for (const file of files) this.indexDependencies(file);
+    for (const file of changed) {
+      if (included.has(file) && fs.existsSync(file)) this.indexDependencies(file);
+    }
     return [...this.operations.values()].flat();
   }
 
